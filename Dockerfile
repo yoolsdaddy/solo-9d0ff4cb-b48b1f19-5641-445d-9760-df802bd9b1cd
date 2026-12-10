@@ -1,11 +1,12 @@
 # syntax=docker/dockerfile:1
 
-# --- stage 1: build the Linux ELF sample -----------------------------------
+# --- stage 1: build the Linux ELF samples ----------------------------------
 FROM gcc:12-bookworm AS sample-build
 WORKDIR /build
-COPY sample/scale_sample.c .
+COPY sample/scale_sample.c sample/scale_helper_sample.c ./
 # Static link so the runtime stage needs no matching glibc.
-RUN gcc -O2 -Wall -Wextra -std=gnu11 -static -o scale_sample scale_sample.c
+RUN gcc -O2 -Wall -Wextra -std=gnu11 -static -o scale_sample scale_sample.c \
+ && gcc -O2 -Wall -Wextra -std=gnu11 -static -o scale_helper_sample scale_helper_sample.c
 
 # --- stage 2: diagnostic API (stdlib only, no pip installs) -----------------
 FROM python:3.11-slim-bookworm
@@ -20,6 +21,7 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 COPY --from=sample-build /build/scale_sample /app/bin/scale_sample
+COPY --from=sample-build /build/scale_helper_sample /app/bin/scale_helper_sample
 COPY service/app.py /app/service/app.py
 
 EXPOSE 8080

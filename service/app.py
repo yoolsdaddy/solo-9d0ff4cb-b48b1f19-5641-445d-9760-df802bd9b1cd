@@ -21,6 +21,20 @@ reports exactly what happens on the wire:
                         result: the handshake completes and the receipt is
                         02 0A 0D 00 03.
 
+Early mutual-wait judgement (opt-in, pipe mode only):
+  mutual_wait_detect=1 (alias: deadlock_detect=1)
+    While the sample is still in its self-check phase, the original ready
+    line timeout applies unchanged. Once the *main* process (at most one
+    single-threaded helper exists; confirmation reads never time out and
+    are not interrupted by signals) is observed blocked reading the
+    confirmation while the received bytes do not make a complete ready
+    line, and no live process that could still write keeps a write end of
+    the readiness pipe (a blocked, single-threaded main holding one cannot
+    produce further bytes either), no further byte can ever complete the
+    ready line: the round is terminated within a one-second window and
+    reported with outcome "mutual_wait", including the main PID and the
+    hex of the prefix actually received.
+
 Endpoints (GET and POST both accepted):
   /health          liveness probe
   /diagnose        run both modes, return the side-by-side comparison
@@ -30,6 +44,8 @@ Endpoints (GET and POST both accepted):
 Query parameters (optional, clamped to [50, 30000]):
   line_timeout_ms     how long to wait for the ready line  (default 2000)
   receipt_timeout_ms  how long to wait for the receipt     (default 2000)
+  mutual_wait_detect  1/true/on/yes to enable the early mutual-wait
+                      judgement in pipe mode (alias: deadlock_detect)
 
 Environment:
   SAMPLE_PATH         path of the ELF sample   (default /app/bin/scale_sample)
@@ -43,6 +59,7 @@ import json
 import os
 import pty
 import selectors
+import signal
 import subprocess
 import time
 import tty
@@ -57,7 +74,13 @@ RECEIPT_TIMEOUT_MS = float(os.environ.get("RECEIPT_TIMEOUT_MS", "2000"))
 MAX_TIMEOUT_MS = 30000.0
 MAX_LINE_BYTES = 1 << 16
 REAP_GRACE_S = 1.0
+# Early mutual-wait judgement: once the condition is observed it must hold
+# for MUTUAL_WAIT_GRACE_S before the round is declared a mutual wait. The
+# poll period keeps the actual reaction comfortably inside that second.
+MUTUAL_WAIT_GRACE_S = 1.0
+MUTUAL_WAIT_POLL_S = 0.02
 PORT = int(os.environ.get("PORT", "8080"))
+TRUTHY = frozenset(("1", "true", "on", "yes"))
 
 ROOT_CAUSE = (
     "The sample never flushes stdout. glibc stdout is fully buffered on a "
@@ -82,11 +105,209 @@ def _ms_since(t0: float) -> float:
     return round((time.monotonic() - t0) * 1000.0, 1)
 
 
-def run_session(mode: str, line_timeout_ms: float, receipt_timeout_ms: float) -> dict:
+def _read_text(path: str) -> str | None:
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    except (FileNotFoundError, ProcessLookupError, PermissionError, OSError):
+        return None
+
+
+def _pipe_inode(link: str) -> str | None:
+    """Extract the inode from a /proc/<pid>/fd/N symlink target 'pipe:[n]'."""
+    if link.startswith("pipe:[") and link.endswith("]"):
+        return link[6:-1]
+    return None
+
+
+def _has_live_children(pid: int) -> bool:
+    text = _read_text(f"/proc/{pid}/task/{pid}/children")
+    return bool(text and text.strip())
+
+
+class MutualWaitWatcher:
+    """Early mutual-wait judgement for a raw-pipe session.
+
+    Contract relied upon (guaranteed by the exercised programs): the main
+    process forks at most one helper, both are single threaded, confirmation
+    reads use blocking read(2) without timeouts and no signal handler can
+    interrupt them, and only these two processes hold write ends of the
+    readiness pipe.
+
+    A mutual wait is declared when, continuously for one second:
+      * the main process is blocked in read(2) on the confirmation pipe;
+      * the bytes received so far do not contain a complete ready line;
+      * no live process (the main itself or its at-most-one helper) holds
+        an open write end of the readiness pipe, or the only such end is
+        held by the blocked, single-threaded main process itself.
+    A blocked single-threaded process can never execute another write or
+    flush, so the ready line can never be completed.
+    """
+
+    def __init__(self, main_pid: int, readiness_fd: int, confirmation_fd: int):
+        self.main_pid = main_pid
+        # readiness_fd belongs to this service process (its read end of the
+        # readiness pipe); the sample's write end shares the same inode.
+        self.readiness_inode = self._fd_inode(os.getpid(), readiness_fd)
+        # confirmation_fd is the service's write end; the sample reads from
+        # its own stdin (fd 0), which resolves to the same pipe inode.
+        self.confirmation_inode = self._fd_inode(main_pid, 0)
+        self._condition_since: float | None = None
+        self.helper_pid: int | None = None
+        self.last_prefix_hex: str | None = None
+        self.prefix_length = 0
+
+    @staticmethod
+    def _fd_inode(pid: int, fd: int) -> str | None:
+        try:
+            link = os.readlink(f"/proc/{pid}/fd/{fd}")
+        except OSError:
+            return None
+        return _pipe_inode(link)
+
+    @staticmethod
+    def _alive(pid: int) -> bool:
+        if not os.path.isdir(f"/proc/{pid}"):
+            return False
+        status = _read_text(f"/proc/{pid}/status")
+        return not (status and "\nState:\tZ" in status)
+
+    def _find_helper(self) -> int | None:
+        """Find the one (if any) child of the main process."""
+        if self.helper_pid is not None:
+            return self.helper_pid
+        text = _read_text(f"/proc/{self.main_pid}/task/"
+                          f"{self.main_pid}/children")
+        if not text:
+            return None
+        for token in text.split():
+            try:
+                pid = int(token)
+            except ValueError:
+                continue
+            if self._alive(pid):
+                self.helper_pid = pid
+                return pid
+        return None
+
+    def _blocked_on_confirmation(self) -> bool:
+        """Main process blocked in read(2) on the confirmation pipe fd."""
+        pid = self.main_pid
+        stat = _read_text(f"/proc/{pid}/stat")
+        if stat is None:
+            return False
+        # Field 3 is the state; skip the comm field which may contain spaces.
+        rparen = stat.rfind(")")
+        fields = stat[rparen + 2:].split()
+        if not fields or fields[0] not in ("S", "D"):
+            return False
+        syscall = _read_text(f"/proc/{pid}/syscall")
+        in_read = False
+        if syscall is not None:
+            head = syscall.split(None, 1)[0] if syscall.strip() else ""
+            # /proc/pid/syscall prints the number on Linux (0 is read(2) on
+            # every native architecture the sample images run on); accept the
+            # name too in case a kernel prints it.
+            in_read = head == "0" or head == "read"
+        if not in_read:
+            # wchan is the architecture-independent fallback.
+            wchan = _read_text(f"/proc/{pid}/wchan")
+            if wchan is None or "pipe_read" not in wchan:
+                return False
+        elif self.confirmation_inode is not None:
+            args = syscall.split()
+            # "read <fd> <buf> <count>" — fd is the first argument.
+            try:
+                fd = int(args[1], 0)
+            except (IndexError, ValueError):
+                fd = -1
+            if self._fd_inode(pid, fd) != self.confirmation_inode:
+                return False
+        return True
+
+    def _process_holds_readiness_end(self, pid: int) -> bool:
+        """True if *pid* has any fd referring to the readiness pipe."""
+        if self.readiness_inode is None:
+            return False
+        fd_dir = f"/proc/{pid}/fd"
+        try:
+            names = os.listdir(fd_dir)
+        except OSError:
+            return False
+        for name in names:
+            try:
+                link = os.readlink(f"{fd_dir}/{name}")
+            except OSError:
+                continue
+            if _pipe_inode(link) == self.readiness_inode:
+                return True
+        return False
+
+    def _no_capable_writer_remains(self) -> bool:
+        """Whether the ready line can still be completed by anyone.
+
+        The main process is single threaded and currently blocked in
+        read(2), so an fd it still holds cannot produce further bytes; only
+        a *separate* live process (the at-most-one helper) keeping a write
+        end could complete the line.
+        """
+        helper = self._find_helper()
+        if helper is not None and self._alive(helper):
+            if self._process_holds_readiness_end(helper):
+                return False
+        return True
+
+    def check(self, prefix: bytes) -> tuple[bool, dict | None]:
+        """Return (mutual_wait_declared, detail).
+
+        detail is populated once the condition has been observed (the grace
+        window is still running or has elapsed); it carries the evidence.
+        """
+        self.last_prefix_hex = _hex(prefix)
+        self.prefix_length = len(prefix)
+        condition = (
+            self._alive(self.main_pid)
+            and self._blocked_on_confirmation()
+            and self._no_capable_writer_remains()
+        )
+        now = time.monotonic()
+        if not condition:
+            self._condition_since = None
+            return False, None
+        if self._condition_since is None:
+            self._condition_since = now
+            return False, self._detail(False, now)
+        if now - self._condition_since < MUTUAL_WAIT_GRACE_S:
+            return False, self._detail(False, now)
+        return True, self._detail(True, now)
+
+    def _detail(self, declared: bool, now: float) -> dict:
+        return {
+            "main_pid": self.main_pid,
+            "helper_pid": self.helper_pid,
+            "main_holds_readiness_end":
+                self._process_holds_readiness_end(self.main_pid),
+            "helper_holds_readiness_end": (
+                self._process_holds_readiness_end(self.helper_pid)
+                if self.helper_pid is not None else False),
+            "readiness_pipe_inode": self.readiness_inode,
+            "confirmation_pipe_inode": self.confirmation_inode,
+            "received_prefix_hex": self.last_prefix_hex,
+            "received_prefix_length": self.prefix_length,
+            "condition_held_ms": round(
+                (now - (self._condition_since or now)) * 1000.0, 1),
+            "grace_ms": MUTUAL_WAIT_GRACE_S * 1000.0,
+            "declared": declared,
+        }
+
+
+def run_session(mode: str, line_timeout_ms: float, receipt_timeout_ms: float,
+                mutual_wait_detect: bool = False) -> dict:
     """Run the ELF sample once in *mode* ("pipe" or "pty") and report timings.
 
     The sample process is always reaped (waitpid) before this returns.
     """
+    mutual_wait_detect = mutual_wait_detect and mode == "pipe"
     if mode not in ("pipe", "pty"):
         raise ValueError(f"unknown mode: {mode}")
     if not os.path.isfile(SAMPLE_PATH):
@@ -129,12 +350,24 @@ def run_session(mode: str, line_timeout_ms: float, receipt_timeout_ms: float) ->
     sel = selectors.DefaultSelector()
     sel.register(read_fd, selectors.EVENT_READ)
 
+    watcher = None
+    if mutual_wait_detect:
+        # stdout (read side in this service) == readiness pipe; stdin (write
+        # side here) == confirmation pipe the sample blocks on.
+        watcher = MutualWaitWatcher(
+            proc.pid,
+            readiness_fd=proc.stdout.fileno(),
+            confirmation_fd=proc.stdin.fileno(),
+        )
+
     report = {
         "mode": mode,
         "sample": SAMPLE_PATH,
         "pid": proc.pid,
         "outcome": None,
         "timed_out": False,
+        "mutual_wait_detect": mutual_wait_detect,
+        "mutual_wait": None,
         "first_byte_at_ms": None,
         "ready_line_at_ms": None,
         "ready_line": None,
@@ -158,6 +391,8 @@ def run_session(mode: str, line_timeout_ms: float, receipt_timeout_ms: float) ->
     got_line = False
     eof = False
     oversized = False
+    mutual_wait = False
+    mutual_detail = None
 
     try:
         phase_start = t0
@@ -168,8 +403,19 @@ def run_session(mode: str, line_timeout_ms: float, receipt_timeout_ms: float) ->
             remaining_s = budget_ms / 1000.0 - (time.monotonic() - phase_start)
             if remaining_s <= 0:
                 break
-            if not sel.select(remaining_s):
-                break  # phase timeout
+            # With the early judgement enabled, bound each select so the
+            # /proc-based watcher is polled at a fixed cadence. The original
+            # ready-line timeout still bounds the whole self-check phase.
+            wait_s = remaining_s
+            if watcher is not None:
+                wait_s = min(wait_s, MUTUAL_WAIT_POLL_S)
+            events = sel.select(wait_s)
+            if not events:
+                if watcher is not None and not got_line and not eof:
+                    mutual_wait, mutual_detail = watcher.check(bytes(line_buf))
+                    if mutual_wait:
+                        break
+                continue  # phase timeout (or another poll tick)
             try:
                 chunk = os.read(read_fd, 4096)
             except BlockingIOError:
@@ -181,6 +427,21 @@ def run_session(mode: str, line_timeout_ms: float, receipt_timeout_ms: float) ->
                 raise
             if not chunk:
                 eof = True
+                if watcher is None or got_line:
+                    break
+                # All write ends are closed. Stop polling the dead fd and
+                # wait out the one-second judgement via /proc instead of
+                # spinning; the original timeout still bounds this phase.
+                sel.unregister(read_fd)
+                while True:
+                    remaining_s = (line_timeout_ms / 1000.0
+                                   - (time.monotonic() - phase_start))
+                    if remaining_s <= 0:
+                        break
+                    mutual_wait, mutual_detail = watcher.check(bytes(line_buf))
+                    if mutual_wait:
+                        break
+                    time.sleep(min(MUTUAL_WAIT_POLL_S, remaining_s))
                 break
 
             if report["first_byte_at_ms"] is None:
@@ -220,14 +481,37 @@ def run_session(mode: str, line_timeout_ms: float, receipt_timeout_ms: float) ->
             except subprocess.TimeoutExpired:
                 pass
         if proc.poll() is None:
-            try:
-                proc.kill()
-            except OSError:
-                pass
+            # A sample may have forked a helper (e.g. scale_helper_sample);
+            # in pipe mode it shares the session group and must be taken down
+            # together so an orphaned helper cannot outlive the round.
+            group_kill = mode == "pipe" and _has_live_children(proc.pid)
+            if group_kill:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+            else:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:  # pragma: no cover - defensive
             pass
+        # Best-effort reaping of any helper (other member of the group).
+        if mode == "pipe":
+            for _ in range(50):
+                try:
+                    done, _ = os.waitpid(-proc.pid, os.WNOHANG)
+                except ChildProcessError:
+                    break
+                if done == 0:
+                    break
+                time.sleep(0.02)
         report["process_reaped"] = proc.returncode is not None
         report["returncode"] = proc.returncode
         if proc.returncode is not None:
@@ -245,7 +529,26 @@ def run_session(mode: str, line_timeout_ms: float, receipt_timeout_ms: float) ->
                     pass
 
     # --- outcome ---
-    if not got_line:
+    if mutual_wait:
+        report["outcome"] = "mutual_wait"
+        report["timed_out"] = False
+        if mutual_detail is not None:
+            report["mutual_wait"] = {
+                "main_pid": mutual_detail["main_pid"],
+                "helper_pid": mutual_detail["helper_pid"],
+                "main_holds_readiness_end":
+                    mutual_detail["main_holds_readiness_end"],
+                "helper_holds_readiness_end":
+                    mutual_detail["helper_holds_readiness_end"],
+                "received_prefix_hex": mutual_detail["received_prefix_hex"],
+                "received_prefix_length": mutual_detail["received_prefix_length"],
+                "readiness_pipe_inode": mutual_detail["readiness_pipe_inode"],
+                "confirmation_pipe_inode":
+                    mutual_detail["confirmation_pipe_inode"],
+                "condition_held_ms": mutual_detail["condition_held_ms"],
+                "grace_ms": mutual_detail["grace_ms"],
+            }
+    elif not got_line:
         if oversized:
             report["outcome"] = "ready_line_too_long"
         elif eof:
@@ -284,6 +587,16 @@ def _clamp_timeouts(query: dict) -> tuple:
     )
 
 
+def _mutual_wait_enabled(query: dict) -> bool:
+    for name in ("mutual_wait_detect", "deadlock_detect"):
+        try:
+            if query[name][0].strip().lower() in TRUTHY:
+                return True
+        except (KeyError, IndexError):
+            continue
+    return False
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "ScaleDiag/1.0"
     protocol_version = "HTTP/1.1"
@@ -313,7 +626,9 @@ class Handler(BaseHTTPRequestHandler):
                     "endpoints": {
                         "/health": "liveness probe",
                         "/diagnose": "run pipe and pty modes, side by side",
-                        "/diagnose/pipe": "raw-pipe run (expected: timeout)",
+                        "/diagnose/pipe": "raw-pipe run (expected: timeout; "
+                                          "mutual_wait_detect=1 for early "
+                                          "mutual-wait judgement)",
                         "/diagnose/pty": "compatible pty run (expected: handshake_complete)",
                     },
                 })
@@ -328,8 +643,10 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/diagnose/pty":
                 self._run_one("pty", parsed.query)
             elif path == "/diagnose":
-                line_ms, receipt_ms = _clamp_timeouts(parse_qs(parsed.query))
-                pipe = run_session("pipe", line_ms, receipt_ms)
+                query = parse_qs(parsed.query)
+                line_ms, receipt_ms = _clamp_timeouts(query)
+                detect = _mutual_wait_enabled(query)
+                pipe = run_session("pipe", line_ms, receipt_ms, detect)
                 compat = run_session("pty", line_ms, receipt_ms)
                 self._send_json(200, {
                     "sample": SAMPLE_PATH,
@@ -359,8 +676,11 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(500, {"error": type(exc).__name__, "detail": str(exc)})
 
     def _run_one(self, mode: str, query: str) -> None:
-        line_ms, receipt_ms = _clamp_timeouts(parse_qs(query))
-        self._send_json(200, run_session(mode, line_ms, receipt_ms))
+        parsed_query = parse_qs(query)
+        line_ms, receipt_ms = _clamp_timeouts(parsed_query)
+        detect = _mutual_wait_enabled(parsed_query)
+        self._send_json(
+            200, run_session(mode, line_ms, receipt_ms, detect))
 
     def log_message(self, fmt: str, *args) -> None:
         print(f"[{self.log_date_time_string()}] {self.address_string()} {fmt % args}",

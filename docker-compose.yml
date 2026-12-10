@@ -16,3 +16,31 @@ services:
       LINE_TIMEOUT_MS: "2000"
       RECEIPT_TIMEOUT_MS: "2000"
     restart: unless-stopped
+
+  # Local main+helper sample for the early mutual-wait judgement. Started on
+  # demand (the default profile keeps the original service unchanged):
+  #   docker compose --profile helper-sample up --build
+  # Then, e.g. (the round finishes ~1 s after the helper closes its last
+  # write end, instead of waiting out the 30 s ready-line timeout):
+  #   curl 'localhost:8081/diagnose/pipe?mutual_wait_detect=1'
+  # Set SCALE_HELPER_MODE=happy (the default) to see the handshake instead:
+  # the helper completes the ready line after SCALE_HELPER_DELAY_S seconds
+  # and the service replies with receipt 02 0A 0D 00 03.
+  scale-diag-helper-sample:
+    build: .
+    image: scale-diag:latest
+    container_name: scale-diag-helper-sample
+    profiles: ["helper-sample"]
+    ports:
+      - "8081:8080"
+    environment:
+      # Main + at-most-one-helper ELF. SCALE_HELPER_MODE selects
+      # happy / deadlock / nohelper (also accepted as argv[1]).
+      SAMPLE_PATH: /app/bin/scale_helper_sample
+      SCALE_HELPER_MODE: deadlock
+      SCALE_HELPER_DELAY_S: "0.2"
+      CONFIRMATION: OPEN
+      # The self-check phase still uses the original ready-line timeout.
+      LINE_TIMEOUT_MS: "30000"
+      RECEIPT_TIMEOUT_MS: "2000"
+    restart: unless-stopped
