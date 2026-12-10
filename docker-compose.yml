@@ -1,0 +1,18 @@
+name: scale-diag
+
+services:
+  scale-diag:
+    build: .
+    image: scale-diag:latest
+    container_name: scale-diag
+    ports:
+      - "8080:8080"
+    environment:
+      # Path of the ELF sample inside the container (built in the Dockerfile).
+      SAMPLE_PATH: /app/bin/scale_sample
+      # Confirmation line the service sends once the ready line is complete.
+      CONFIRMATION: OPEN
+      # How long the raw-pipe mode waits for the ready line before timing out.
+      LINE_TIMEOUT_MS: "2000"
+      RECEIPT_TIMEOUT_MS: "2000"
+    restart: unless-stopped
